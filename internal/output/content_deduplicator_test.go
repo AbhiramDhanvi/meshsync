@@ -403,3 +403,30 @@ func TestContentDeduplicatorWriter_NilSafety(t *testing.T) {
 	zeroWriter := &ContentDeduplicatorWriter{}
 	assert.Error(t, zeroWriter.Write(resourceWithUID("uid-1", "100"), broker.Add, config.PipelineConfig{}))
 }
+
+func TestProcessor_ResetForwardsToResettableWriter(t *testing.T) {
+	var nilProc *Processor
+	nilProc.Reset()
+
+	emptyProc := NewProcessor()
+	emptyProc.Reset()
+
+	mock := &mockWriter{}
+	dedup := NewContentDeduplicatorWriter(mock)
+	proc := NewProcessor()
+	proc.SetOutput(dedup)
+
+	res := resourceWithUID("uid-proc-reset", "rv-1")
+	cfg := config.PipelineConfig{}
+	assert.NoError(t, proc.Write(res, broker.Add, cfg))
+	assert.NoError(t, proc.Write(res, broker.Update, cfg))
+	assert.Len(t, mock.written, 1)
+
+	proc.Reset()
+	assert.NoError(t, proc.Write(res, broker.Add, cfg))
+	assert.Len(t, mock.written, 2, "Processor.Reset must clear cached dedup entries")
+
+	// Non-resettable writer must be a safe no-op.
+	proc.SetOutput(mock)
+	proc.Reset()
+}

@@ -1054,6 +1054,70 @@ func TestRunLifecycleAndChannelsNilLogDoNotPanic(t *testing.T) {
 	assertRunResyncAndStop(t, h, stopCh, resyncCh, restarted)
 }
 
+type resetSpyWriter struct {
+	resets  atomic.Int32
+	onReset func()
+}
+
+func (w *resetSpyWriter) Write(model.KubernetesResource, broker.EventType, config.PipelineConfig) error {
+	return nil
+}
+
+func (w *resetSpyWriter) Reset() {
+	w.resets.Add(1)
+	if w.onReset != nil {
+		w.onReset()
+	}
+}
+
+func TestRestartDiscovery_ResetsOutputWriterBeforeNextRun(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	var order []string
+	var orderMu sync.Mutex
+	record := func(step string) {
+		orderMu.Lock()
+		order = append(order, step)
+		orderMu.Unlock()
+	}
+
+	spy := &resetSpyWriter{onReset: func() { record("reset") }}
+	h, err := New(nil, nil, newTestLogger(t), nil, spy, map[string]channels.GenericChannel{
+		channels.Stop: channels.NewStopChannel(),
+	}, config.OutputFiltrationContainer{})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	h.InformerUpdater = func() error { return nil }
+	started := make(chan struct{}, 2)
+	h.DiscoveryStarter = func(ch chan struct{}) {
+		record("start")
+		started <- struct{}{}
+		<-ch
+	}
+	defer func() {
+		h.lifecycleMu.Lock()
+		h.stopped = true
+		h.stopCurrentDiscoveryLocked()
+		h.lifecycleMu.Unlock()
+		h.discoveryWg.Wait()
+	}()
+
+	if stopped := h.restartDiscovery(nil); stopped {
+		t.Fatal("restartDiscovery() returned stopped=true unexpectedly")
+	}
+	<-started
+
+	if got := spy.resets.Load(); got != 1 {
+		t.Fatalf("Reset called %d times, want 1", got)
+	}
+	orderMu.Lock()
+	defer orderMu.Unlock()
+	if !reflect.DeepEqual(order, []string{"reset", "start"}) {
+		t.Fatalf("order = %v, want [reset start]", order)
+	}
+}
+
 func TestWatchIteration_StopsWhenStopChannelCloses(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 

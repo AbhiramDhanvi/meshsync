@@ -204,8 +204,12 @@ func (h *Handler) restartDiscovery(stopCh <-chan struct{}) bool {
 		h.logError(ErrNewInformer(err))
 	}
 	// Drain the previous discovery run's output queue now that its informers
-	// have been shut down, before starting a fresh discovery run and queue.
+	// have been shut down, before clearing cached dedup state and starting a
+	// fresh discovery run so stale in-flight writes cannot re-populate hashes.
 	h.drainCurrentQueue()
+	if h.outputReset != nil {
+		h.outputReset()
+	}
 
 	h.lifecycleMu.Lock()
 	if h.stopped {

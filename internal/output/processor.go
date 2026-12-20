@@ -35,3 +35,14 @@ func (p *Processor) Write(
 	}
 	return p.output.Write(obj, evtype, config)
 }
+
+// Reset forwards Reset to the underlying writer when it implements
+// ResettableWriter so discovery resyncs can clear cached dedup state.
+func (p *Processor) Reset() {
+	if p == nil || isNil(p.output) {
+		return
+	}
+	if r, ok := p.output.(ResettableWriter); ok {
+		r.Reset()
+	}
+}
