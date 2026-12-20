@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -1331,5 +1332,134 @@ func TestSessionContextCancelsOnStopSession(t *testing.T) {
 	case <-stopCh:
 		t.Fatal("global stopCh should remain open")
 	default:
+	}
+}
+
+type failingSubscribeExecBroker struct {
+	broker.Handler
+	subscribeErr error
+	unsubscribed atomic.Int32
+}
+
+func (b *failingSubscribeExecBroker) SubscribeWithChannel(string, string, chan *broker.Message) error {
+	return b.subscribeErr
+}
+
+func (b *failingSubscribeExecBroker) Unsubscribe(string) error {
+	b.unsubscribed.Add(1)
+	return nil
+}
+
+func TestStreamSession_SubscribeFailureAbortsAndDeletesSession(t *testing.T) {
+	ignoreCurrent := goleak.IgnoreCurrent()
+	t.Cleanup(func() {
+		goleak.VerifyNone(t, ignoreCurrent)
+	})
+
+	h := newExecTestHarness(t, http.NotFoundHandler())
+	t.Cleanup(func() { h.Broker.CloseConnection() })
+	br := &failingSubscribeExecBroker{
+		Handler:      h.Broker,
+		subscribeErr: errors.New("subscribe failed"),
+	}
+	h.Broker = br
+
+	const id = "exec.ns.pod.ctr.sub-fail"
+	if _, created := h.addSession(id); !created {
+		t.Fatal("expected session to be created")
+	}
+
+	h.streamSession(id, model.ExecRequest{
+		ID:        "sub-fail",
+		Namespace: testLogNamespace,
+		Name:      testLogPod,
+		Container: testLogContainer,
+	}, config.ListenerConfig{})
+
+	if _, ok := h.getSession(id); ok {
+		t.Fatalf("session %q still present after subscribe failure", id)
+	}
+	if got := br.unsubscribed.Load(); got != 0 {
+		t.Fatalf("Unsubscribe called %d times without successful subscribe, want 0", got)
+	}
+}
+
+type blockingErrorPublishBroker struct {
+	broker.Handler
+	targetID string
+	once     sync.Once
+	entered  chan struct{}
+	release  chan struct{}
+}
+
+func (b *blockingErrorPublishBroker) Publish(subject string, msg *broker.Message) error {
+	if subject == b.targetID && msg != nil && msg.ObjectType == broker.ErrorObject {
+		b.once.Do(func() {
+			close(b.entered)
+			<-b.release
+		})
+	}
+	return b.Handler.Publish(subject, msg)
+}
+
+func TestStreamSession_KeepsSessionUntilChildrenExit(t *testing.T) {
+	ignoreCurrent := goleak.IgnoreCurrent()
+	t.Cleanup(func() {
+		goleak.VerifyNone(t, ignoreCurrent)
+	})
+
+	h := newExecTestHarness(t, http.NotFoundHandler())
+	t.Cleanup(func() { h.Broker.CloseConnection() })
+
+	req := model.ExecRequest{
+		ID:        "teardown-order",
+		Namespace: testLogNamespace,
+		Name:      testLogPod,
+		Container: testLogContainer,
+	}
+	id := execSessionID(req)
+	br := &blockingErrorPublishBroker{
+		Handler:  h.Broker,
+		targetID: id,
+		entered:  make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	h.Broker = br
+
+	if _, created := h.addSession(id); !created {
+		t.Fatal("expected session to be created")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.streamSession(id, req, config.ListenerConfig{})
+	}()
+
+	select {
+	case <-br.entered:
+	case <-time.After(3 * time.Second):
+		close(br.release)
+		<-done
+		t.Fatal("runExecTTY did not publish error object")
+	}
+
+	// While runExecTTY is still inside Publish, terminate() has already run
+	// (closing pipes/unsubscribing), yet the session ID must stay reserved so a
+	// reconnect cannot reuse it and receive stale output or errors.
+	if _, ok := h.getSession(id); !ok {
+		close(br.release)
+		<-done
+		t.Fatalf("session %q was deleted before child goroutines exited", id)
+	}
+
+	close(br.release)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("streamSession did not exit after releasing Publish")
+	}
+	if _, ok := h.getSession(id); ok {
+		t.Fatalf("session %q still present after streamSession exited", id)
 	}
 }

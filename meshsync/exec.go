@@ -24,6 +24,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -240,6 +241,7 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 	// explicit Stop, or the global channels.Stop). Closing the pipes unblocks the
 	// stdout reader and any in-flight stdin write, so no goroutine is left blocked.
 	done := make(chan struct{})
+	var subscribed atomic.Bool
 	var once sync.Once
 	terminate := func() {
 		once.Do(func() {
@@ -250,25 +252,34 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 			// without this the subscription and its goroutine would leak for the
 			// process lifetime. Unsubscribe is idempotent, so the repeated
 			// terminate() calls (defer + TTY goroutine) are safe.
-			h.unsubscribeSessionInput(inputSubject)
+			if subscribed.Load() {
+				h.unsubscribeSessionInput(inputSubject)
+			}
 			// Closing both ends of both pipes unblocks the TTY streamer, the
 			// stdout reader (Read returns io.ErrClosedPipe) and any stdin writer.
 			_ = putStdin.Close()
 			_ = tstdin.Close()
 			_ = stdout.Close()
 			_ = getStdout.Close()
-			h.deleteSession(id)
 		})
 	}
+	// Delete the session ID only after terminate() and childWg.Wait() finish
+	// (LIFO defer order) so a reused ID cannot receive stale output or errors
+	// from this session's unwinding goroutines.
+	defer h.deleteSession(id)
+
+	if err := h.Broker.SubscribeWithChannel(inputSubject, generateID(), subCh); err != nil {
+		h.logError(ErrExecTerminal(err))
+		terminate()
+		return
+	}
+	subscribed.Store(true)
+
 	var childWg sync.WaitGroup
 	childWg.Add(3)
 	defer childWg.Wait()
 
 	defer terminate()
-
-	if err := h.Broker.SubscribeWithChannel(inputSubject, generateID(), subCh); err != nil {
-		h.logError(ErrExecTerminal(err))
-	}
 
 	// Put the terminal into raw mode to prevent it echoing characters twice.
 	t := term.TTY{
